@@ -68,8 +68,40 @@ class StatsResponse(BaseModel):
     garbage_bytes: int
 
 
+class TemplateSwitchRequest(BaseModel):
+    """Operator-supplied replacement template image.
+
+    The image must live in the template directory and be exactly the same
+    size as the active template.
+    """
+
+    path: str = Field(..., description="path of the new same-size read-only image")
+
+
+class TemplateSwitchResponse(BaseModel):
+    switch_id: int
+    state: str
+    source_path: str
+    managed_path: str
+    blocks_total: int
+    blocks_equal: int
+    blocks_copied: int
+    error: Optional[str]
+    created_at: float
+    updated_at: float
+
+
+class TemplateInfoResponse(BaseModel):
+    active_template_path: str
+    template_size: int
+    block_count: int
+    block_size: int
+    switch_running: bool
+
+
 class HealthResponse(BaseModel):
     status: str
     block_count: int
     block_size: int
     gc_running: bool
+    switch_running: bool = False

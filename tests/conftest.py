@@ -38,6 +38,27 @@ def template_block(i: int) -> bytes:
     return bytes([i & 0xFF]) * BLOCK_SIZE
 
 
+def make_alternative_template(
+    path: str,
+    size: int = TEMPLATE_SIZE,
+    differ_indices=(2, 7, 64),
+    fill: int = 0x7E,
+) -> bytes:
+    """Write a same-size image that differs from the template on given blocks."""
+    n = size // BLOCK_SIZE
+    differ = set(differ_indices)
+    with open(path, "wb") as f:
+        for i in range(n):
+            if i in differ:
+                f.write(bytes([fill]) * BLOCK_SIZE)
+            else:
+                f.write(bytes([i & 0xFF]) * BLOCK_SIZE)
+    return b"".join(
+        (bytes([fill]) if i in differ else bytes([i & 0xFF])) * BLOCK_SIZE
+        for i in range(n)
+    )
+
+
 @pytest.fixture
 def paths(tmp_path):
     template = tmp_path / "template.img"

@@ -2,12 +2,13 @@
 
 Layout under ``data_dir``::
 
-    meta.sqlite          # block map, chunk index, GC run records (WAL mode)
-    chunks/chunk-<g>.bin # append-only differential data chunks (immutable once sealed)
+    meta.sqlite              # block map, chunk index, run records (WAL mode)
+    chunks/chunk-<g>.bin     # append-only differential data chunks
+    templates/template-<n>.img  # managed read-only template images
 
 Block semantics (4 KiB addressing, template is read-only):
 
-* TEMPLATE  -- never written nor discarded: reads come from the template image
+* TEMPLATE  -- never written nor discarded: reads come from the active template
 * DATA      -- differential data lives in a chunk (gen, offset, length)
 * DISCARDED -- guest executed TRIM/discard: reads return zero until rewritten;
                the state survives process restarts
@@ -21,11 +22,23 @@ chunk has zero references its file is deleted, releasing disk space.
 Crashes mid-run only leave sealed chunks behind; retrying the run finishes
 the relocation and deletes the files.  Confirmed writes/discards are never
 rolled back.
+
+Template switching replaces the active read-only image with another image
+of the *same size*.  The operator-supplied image is first copied into the
+managed ``templates/`` directory (so reads never depend on an external mount
+once a switch commits), then compared block by block against the active
+template in small batches; blocks that differ have their old value
+materialized into the differential data, while identical blocks simply
+start resolving from the new image.  The active template path is swapped in
+a single metadata commit.  A crash before that commit leaves the old
+template active and the run retryable; after the commit the old image is no
+longer referenced anywhere and may be removed.
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import threading
 import time
@@ -55,6 +68,11 @@ GC_RUNNING = "running"
 GC_DONE = "done"
 GC_FAILED = "failed"
 
+# template switch lifecycle
+SWITCH_RUNNING = "running"
+SWITCH_DONE = "done"
+SWITCH_FAILED = "failed"
+
 
 class DiskError(Exception):
     """Base class for storage errors."""
@@ -76,6 +94,14 @@ class GCConflict(DiskError):
     """A GC run is already in progress."""
 
 
+class TemplateSwitchConflict(DiskError):
+    """A template switch (or GC run) already holds the exclusive operation."""
+
+
+class BadTemplateImage(DiskError):
+    """The operator-supplied replacement template is unusable."""
+
+
 class DiskStore:
     """Single-machine differential disk backed by local files and SQLite."""
 
@@ -88,6 +114,7 @@ class DiskStore:
         self.data_dir = os.path.abspath(data_dir)
         self.template_path = os.path.abspath(template_path)
         self.chunks_dir = os.path.join(self.data_dir, "chunks")
+        self.templates_dir = os.path.join(self.data_dir, "templates")
         self.db_path = os.path.join(self.data_dir, "meta.sqlite")
         self.gc_batch_size = max(1, int(gc_batch_size))
 
@@ -95,14 +122,24 @@ class DiskStore:
         self._fds: dict[int, object] = {}
         self._template_fd = None
         self._gc_thread: Optional[threading.Thread] = None
+        self._switch_thread: Optional[threading.Thread] = None
+        # Explicit operation gates: stay set for the whole worker lifetime,
+        # including the lock-released gaps between batches, so the mutual
+        # exclusion between GC and template switches never has a window.
+        self._gc_op_active = False
+        self._switch_op_active = False
         self._closed = False
         self._gc_generation = 0  # bumped whenever a worker finishes
         # Test/observability hooks (production code leaves them as None).
         # _gc_relocate_hook is invoked once per relocated block under the
         # store lock, inside the relocation transaction.
         self._gc_relocate_hook = None
+        # Invoked once per compared block under the store lock, inside the
+        # switch comparison transaction: (switch_id, index, equal: bool).
+        self._switch_compare_hook = None
 
         os.makedirs(self.chunks_dir, exist_ok=True)
+        os.makedirs(self.templates_dir, exist_ok=True)
         self._db = sqlite3.connect(
             self.db_path, check_same_thread=False, isolation_level=None
         )
@@ -144,6 +181,18 @@ class DiskStore:
                 created_at      REAL NOT NULL,
                 updated_at      REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS template_switches (
+                switch_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+                state         TEXT NOT NULL,
+                source_path   TEXT NOT NULL,
+                managed_path  TEXT NOT NULL,
+                blocks_total  INTEGER NOT NULL DEFAULT 0,
+                blocks_equal  INTEGER NOT NULL DEFAULT 0,
+                blocks_copied INTEGER NOT NULL DEFAULT 0,
+                error         TEXT,
+                created_at    REAL NOT NULL,
+                updated_at    REAL NOT NULL
+            );
             """
         )
 
@@ -162,6 +211,9 @@ class DiskStore:
 
     def _chunk_path(self, gen: int) -> str:
         return os.path.join(self.chunks_dir, f"chunk-{gen}.bin")
+
+    def _managed_template_path(self, seq: int) -> str:
+        return os.path.join(self.templates_dir, f"template-{seq}.img")
 
     def _open_chunk_fd(self, gen: int):
         fd = open(self._chunk_path(gen), "r+b")
@@ -187,18 +239,25 @@ class DiskStore:
 
     def _open_or_init(self) -> None:
         """Initialize a fresh store or recover an existing one."""
-        if not os.path.exists(self.template_path):
-            raise DiskError(f"template image not found: {self.template_path}")
-        template_size = os.path.getsize(self.template_path)
-        block_count = (template_size + BLOCK_SIZE - 1) // BLOCK_SIZE
-
         with self._lock:
             stored_count = self._meta_get("block_count")
             if stored_count is None:
-                # fresh store
+                # fresh store: import the configured template into the managed
+                # templates directory so later switches never depend on the
+                # external mount path.
+                if not os.path.exists(self.template_path):
+                    raise DiskError(
+                        f"template image not found: {self.template_path}"
+                    )
+                template_size = os.path.getsize(self.template_path)
+                block_count = (template_size + BLOCK_SIZE - 1) // BLOCK_SIZE
+                managed = self._managed_template_path(1)
+                self._import_template_file(self.template_path, managed, template_size)
                 self._db.execute("BEGIN IMMEDIATE")
                 try:
-                    self._meta_set("template_path", self.template_path)
+                    self._meta_set("template_path", managed)
+                    self._meta_set("template_source_path", self.template_path)
+                    self._meta_set("template_seq", 1)
                     self._meta_set("template_size", template_size)
                     self._meta_set("block_count", block_count)
                     self._meta_set("active_gen", 1)
@@ -206,18 +265,51 @@ class DiskStore:
                     self._db.execute("COMMIT")
                 except Exception:
                     self._db.execute("ROLLBACK")
+                    self._safe_remove(managed)
                     raise
+                self._fsync_dir(self.templates_dir)
                 self._fsync_dir(self.chunks_dir)
             else:
-                if int(stored_count) != block_count:
-                    raise DiskError(
-                        "template image changed size since store was initialized "
-                        f"(stored={stored_count} blocks, now={block_count})"
-                    )
+                # The configured boot-time image may already have been
+                # decommissioned after a successful switch; an existing store
+                # resolves everything through its managed active image.
                 self._recover()
+                template_size = self.template_size
+                block_count = int(stored_count)
 
-            self._template_fd = open(self.template_path, "rb")
+            active_template = self.active_template_path
+            if not os.path.exists(active_template):
+                raise DiskError(
+                    "active template image missing from managed directory: "
+                    f"{active_template}"
+                )
+            if os.path.getsize(active_template) != template_size:
+                raise DiskError(
+                    "active template image changed size since store was "
+                    f"initialized (stored={template_size} bytes)"
+                )
+            self._template_fd = open(active_template, "rb")
             self._gc_generation += 1
+
+    @staticmethod
+    def _import_template_file(src: str, dst: str, expected_size: int) -> None:
+        """Copy a validated external image into the managed templates dir.
+
+        The destination is fully written and fsynced (along with its
+        directory) before any metadata references it, so a committed managed
+        path can never point at a partial file.
+        """
+        with open(src, "rb") as fin, open(dst, "wb") as fout:
+            shutil.copyfileobj(fin, fout, length=1024 * 1024)
+            fout.flush()
+            os.fsync(fout.fileno())
+        actual = os.path.getsize(dst)
+        if actual != expected_size:
+            raise BadTemplateImage(
+                f"template import size mismatch: expected {expected_size}, "
+                f"copied {actual}"
+            )
+        DiskStore._fsync_dir(os.path.dirname(dst))
 
     def _create_chunk(self, gen: int) -> None:
         """Create an empty active chunk (caller holds transaction/lock)."""
@@ -233,12 +325,17 @@ class DiskStore:
         self._open_chunk_fd(gen)
 
     def _recover(self) -> None:
-        """Crash recovery: reconcile chunk files, rows and GC runs."""
-        # 1. interrupted GC runs become failed/retryable
+        """Crash recovery: reconcile chunk files, rows and background runs."""
+        # 1. interrupted background runs become failed/retryable
         self._db.execute(
             "UPDATE gc_runs SET state=?, error=?, updated_at=? "
             "WHERE state=?",
             (GC_FAILED, "interrupted by restart", time.time(), GC_RUNNING),
+        )
+        self._db.execute(
+            "UPDATE template_switches SET state=?, error=?, updated_at=? "
+            "WHERE state=?",
+            (SWITCH_FAILED, "interrupted by restart", time.time(), SWITCH_RUNNING),
         )
 
         # 2. reconcile chunk rows against files
@@ -293,6 +390,18 @@ class DiskStore:
                 except OSError:
                     pass
 
+        # 5. managed template directory: keep only the active image; files
+        #    left behind by failed/interrupted switches are garbage.
+        active_template = self.active_template_path
+        for name in os.listdir(self.templates_dir):
+            full = os.path.join(self.templates_dir, name)
+            if name.endswith(".img") and os.path.isfile(full):
+                if os.path.abspath(full) != os.path.abspath(active_template):
+                    try:
+                        os.remove(full)
+                    except OSError:
+                        pass
+
     # ------------------------------------------------------------- validation
     @property
     def block_count(self) -> int:
@@ -305,6 +414,14 @@ class DiskStore:
     @property
     def active_gen(self) -> int:
         return int(self._meta_get("active_gen"))
+
+    @property
+    def active_template_path(self) -> str:
+        return self._meta_get("template_path")
+
+    @property
+    def template_seq(self) -> int:
+        return int(self._meta_get("template_seq") or 0)
 
     def _validate_index(self, index: int) -> None:
         if not isinstance(index, int) or isinstance(index, bool):
@@ -506,11 +623,18 @@ class DiskStore:
         }
 
     def _gc_busy(self) -> bool:
-        """True only when THIS store's own worker thread is still alive."""
+        """True while a GC operation owns the exclusive gate.
+
+        The flag covers the whole run, including lock-released gaps between
+        relocation batches; the thread check additionally rejects stale
+        workers left over from a previous store instance.
+        """
+        if not self._gc_op_active:
+            return False
         thread = self._gc_thread
         return bool(
-            thread is not None
-            and thread.is_alive()
+            thread is None
+            or thread.is_alive()
             and getattr(thread, "_diffdisk_store", None) is self
         )
 
@@ -529,6 +653,11 @@ class DiskStore:
         with self._lock:
             if self._gc_busy():
                 raise GCConflict("a garbage collection run is already running")
+            if self._switch_busy():
+                raise GCConflict(
+                    "a template switch is in progress; garbage collection is "
+                    "mutually exclusive with template switching"
+                )
 
             # Nothing to reclaim: don't churn generations for a clean store.
             if self._garbage_bytes() == 0:
@@ -578,6 +707,9 @@ class DiskStore:
                         pass
                 raise
             self._fsync_dir(self.chunks_dir)
+            # Claim the exclusive gate while still holding the lock so a
+            # template switch cannot slip in before the worker starts.
+            self._gc_op_active = True
 
             thread = threading.Thread(
                 target=self._gc_worker,
@@ -595,6 +727,11 @@ class DiskStore:
         with self._lock:
             if self._gc_busy():
                 raise GCConflict("a garbage collection run is already running")
+            if self._switch_busy():
+                raise GCConflict(
+                    "a template switch is in progress; garbage collection is "
+                    "mutually exclusive with template switching"
+                )
             row = self._db.execute(
                 "SELECT * FROM gc_runs WHERE run_id=?", (run_id,)
             ).fetchone()
@@ -619,6 +756,7 @@ class DiskStore:
                 "WHERE run_id=?",
                 (GC_RUNNING, now, run_id),
             )
+            self._gc_op_active = True
             thread = threading.Thread(
                 target=self._gc_worker,
                 args=(run_id, pending, self.active_gen),
@@ -778,13 +916,395 @@ class DiskStore:
                     pass
         finally:
             with self._lock:
+                self._gc_op_active = False
+                self._gc_generation += 1
+
+    # ----------------------------------------------------- template switching
+    def _switch_busy(self) -> bool:
+        """True while a template switch owns the exclusive gate."""
+        if not self._switch_op_active:
+            return False
+        thread = self._switch_thread
+        return bool(
+            thread is None
+            or thread.is_alive()
+            and getattr(thread, "_diffdisk_store", None) is self
+        )
+
+    def switch_running(self) -> bool:
+        with self._lock:
+            return self._switch_busy()
+
+    def _switch_dict(self, row: sqlite3.Row) -> dict:
+        return {
+            "switch_id": row["switch_id"],
+            "state": row["state"],
+            "source_path": row["source_path"],
+            "managed_path": row["managed_path"],
+            "blocks_total": row["blocks_total"],
+            "blocks_equal": row["blocks_equal"],
+            "blocks_copied": row["blocks_copied"],
+            "error": row["error"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_template_switches(self, limit: int = 20) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM template_switches ORDER BY switch_id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [self._switch_dict(r) for r in rows]
+
+    def get_template_switch(self, switch_id: int) -> Optional[dict]:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM template_switches WHERE switch_id=?", (switch_id,)
+            ).fetchone()
+            return self._switch_dict(row) if row else None
+
+    def template_info(self) -> dict:
+        with self._lock:
+            return {
+                "active_template_path": self.active_template_path,
+                "template_size": self.template_size,
+                "block_count": self.block_count,
+                "block_size": BLOCK_SIZE,
+                "switch_running": self._switch_busy(),
+            }
+
+    def _validate_switch_source(self, source_path: str) -> int:
+        """Validate the operator-supplied replacement image; return its size."""
+        if not isinstance(source_path, str) or not source_path:
+            raise BadTemplateImage("new template path must be a non-empty string")
+        path = os.path.abspath(source_path)
+        if not os.path.exists(path):
+            raise BadTemplateImage(f"new template image not found: {path}")
+        if not os.path.isfile(path):
+            raise BadTemplateImage(f"new template path is not a regular file: {path}")
+        if os.path.abspath(path) == os.path.abspath(self.active_template_path):
+            raise BadTemplateImage(
+                "new template image is identical to the active template"
+            )
+        size = os.path.getsize(path)
+        if size != self.template_size:
+            raise BadTemplateImage(
+                f"new template size {size} does not match active template "
+                f"size {self.template_size}; replacement images must be the "
+                "same size"
+            )
+        return size
+
+    def start_template_switch(self, source_path: str) -> dict:
+        """Switch the active read-only template to a same-size new image.
+
+        The new image is copied into the managed template directory and then
+        compared block by block with the active template: blocks that differ
+        have their *old* value materialized into the differential data,
+        identical blocks simply resolve from the new image afterwards.
+        Returns immediately; the work runs in a background thread and block
+        I/O keeps being served while it proceeds.
+        """
+        with self._lock:
+            if self._switch_busy():
+                raise TemplateSwitchConflict(
+                    "a template switch is already running"
+                )
+            if self._gc_busy():
+                raise TemplateSwitchConflict(
+                    "a garbage collection run is in progress; template "
+                    "switching is mutually exclusive with garbage collection"
+                )
+            size = self._validate_switch_source(source_path)
+            path = os.path.abspath(source_path)
+
+            now = time.time()
+            cur = self._db.execute(
+                "INSERT INTO template_switches(state,source_path,managed_path,"
+                "blocks_total,blocks_equal,blocks_copied,error,created_at,"
+                "updated_at) VALUES(?,?,?,0,0,0,NULL,?,?)",
+                (SWITCH_RUNNING, path, "", now, now),
+            )
+            switch_id = cur.lastrowid
+            seq = self.template_seq + 1
+            managed = self._managed_template_path(seq)
+            self._db.execute(
+                "UPDATE template_switches SET managed_path=? WHERE switch_id=?",
+                (managed, switch_id),
+            )
+            # Claim the exclusive gate before releasing the lock so no other
+            # switch/GC can slip in while the image is being staged.
+            self._switch_op_active = True
+
+        # Copy outside any transaction; block I/O is never blocked here.
+        try:
+            self._import_template_file(path, managed, size)
+        except Exception:
+            with self._lock:
+                self._switch_op_active = False
+                self._db.execute(
+                    "UPDATE template_switches SET state=?, error=?, "
+                    "updated_at=? WHERE switch_id=?",
+                    (
+                        SWITCH_FAILED,
+                        "failed to stage new template image",
+                        time.time(),
+                        switch_id,
+                    ),
+                )
+                self._safe_remove(managed)
+            raise
+
+        thread = threading.Thread(
+            target=self._switch_worker,
+            args=(switch_id, path, managed, seq),
+            name=f"template-switch-{switch_id}",
+            daemon=True,
+        )
+        thread._diffdisk_store = self
+        self._switch_thread = thread
+        thread.start()
+        return self.get_template_switch(switch_id)
+
+    def retry_template_switch(self, switch_id: int) -> dict:
+        """Retry a failed/interrupted switch. The old template stays active."""
+        with self._lock:
+            if self._switch_busy():
+                raise TemplateSwitchConflict(
+                    "a template switch is already running"
+                )
+            if self._gc_busy():
+                raise TemplateSwitchConflict(
+                    "a garbage collection run is in progress; template "
+                    "switching is mutually exclusive with garbage collection"
+                )
+            row = self._db.execute(
+                "SELECT * FROM template_switches WHERE switch_id=?",
+                (switch_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFound(f"template switch {switch_id} not found")
+            if row["state"] == SWITCH_RUNNING:
+                raise TemplateSwitchConflict(
+                    f"template switch {switch_id} is already running"
+                )
+            if row["state"] == SWITCH_DONE:
+                return self._switch_dict(row)
+
+            source_path = row["source_path"]
+            size = self._validate_switch_source(source_path)
+            seq = self.template_seq + 1
+            managed = self._managed_template_path(seq)
+            now = time.time()
+            self._db.execute(
+                "UPDATE template_switches SET state=?, managed_path=?, "
+                "blocks_total=0, blocks_equal=0, blocks_copied=0, error=NULL, "
+                "updated_at=? WHERE switch_id=?",
+                (SWITCH_RUNNING, managed, now, switch_id),
+            )
+            self._switch_op_active = True
+
+        try:
+            self._import_template_file(source_path, managed, size)
+        except Exception:
+            with self._lock:
+                self._switch_op_active = False
+                self._db.execute(
+                    "UPDATE template_switches SET state=?, error=?, "
+                    "updated_at=? WHERE switch_id=?",
+                    (
+                        SWITCH_FAILED,
+                        "failed to stage new template image",
+                        time.time(),
+                        switch_id,
+                    ),
+                )
+                self._safe_remove(managed)
+            raise
+
+        thread = threading.Thread(
+            target=self._switch_worker,
+            args=(switch_id, source_path, managed, seq),
+            name=f"template-switch-{switch_id}-retry",
+            daemon=True,
+        )
+        thread._diffdisk_store = self
+        self._switch_thread = thread
+        self._switch_op_active = True
+        thread.start()
+        return self.get_template_switch(switch_id)
+
+    def wait_for_switch(self, switch_id: int, timeout: float = 30.0) -> dict:
+        """Block until a switch reaches a terminal state (test/helper)."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            run = self.get_template_switch(switch_id)
+            if run is None:
+                raise DiskError(f"template switch {switch_id} not found")
+            if run["state"] != SWITCH_RUNNING:
+                return run
+            time.sleep(0.01)
+        raise TimeoutError(
+            f"template switch {switch_id} did not finish within {timeout}s"
+        )
+
+    @staticmethod
+    def _safe_remove(path: str) -> None:
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+    def _switch_worker(
+        self, switch_id: int, source_path: str, managed: str, seq: int
+    ) -> None:
+        """Compare staged image against the active template, then atomically swap.
+
+        Batch boundaries release the store lock so guest block I/O keeps
+        flowing; only the short per-batch transaction and the final swap
+        pause block operations.
+        """
+        total = equal = copied = 0
+        try:
+            new_fd = open(managed, "rb")
+            try:
+                block_count = self.block_count
+                total = block_count
+                for start in range(0, block_count, self.gc_batch_size):
+                    end = min(start + self.gc_batch_size, block_count)
+                    batch_equal = batch_copied = 0
+                    with self._lock:
+                        self._db.execute("BEGIN IMMEDIATE")
+                        try:
+                            gen = self.active_gen
+                            chunk_size = self._db.execute(
+                                "SELECT size FROM chunks WHERE gen=?", (gen,)
+                            ).fetchone()["size"]
+                            for index in range(start, end):
+                                old_block = self._read_template(index)
+                                new_fd.seek(index * BLOCK_SIZE)
+                                new_block = new_fd.read(BLOCK_SIZE)
+                                if len(new_block) < BLOCK_SIZE:
+                                    # same-size images: pad a short tail read,
+                                    # mirroring template read semantics
+                                    new_block = new_block + b"\x00" * (
+                                        BLOCK_SIZE - len(new_block)
+                                    )
+                                is_equal = old_block == new_block
+                                if is_equal:
+                                    batch_equal += 1
+                                else:
+                                    # Preserve the old value in the diff disk.
+                                    # The conditional INSERT loses to any block
+                                    # the guest wrote/discarded concurrently:
+                                    # confirmed guest mutations always win.
+                                    offset = self._append_active(gen, old_block)
+                                    chunk_size += BLOCK_SIZE
+                                    cur = self._db.execute(
+                                        "INSERT INTO blocks(block_index,state,"
+                                        "gen,offset,length) SELECT ?,?,?,?,? "
+                                        "WHERE NOT EXISTS (SELECT 1 FROM blocks "
+                                        "WHERE block_index=?)",
+                                        (
+                                            index,
+                                            STATE_DATA,
+                                            gen,
+                                            offset,
+                                            BLOCK_SIZE,
+                                            index,
+                                        ),
+                                    )
+                                    if cur.rowcount:
+                                        batch_copied += 1
+                            self._db.execute(
+                                "UPDATE chunks SET size=? WHERE gen=?",
+                                (chunk_size, gen),
+                            )
+                            equal += batch_equal
+                            copied += batch_copied
+                            self._db.execute(
+                                "UPDATE template_switches SET blocks_total=?, "
+                                "blocks_equal=?, blocks_copied=?, updated_at=? "
+                                "WHERE switch_id=?",
+                                (total, equal, copied, time.time(), switch_id),
+                            )
+                            self._db.execute("COMMIT")
+                        except Exception:
+                            self._db.execute("ROLLBACK")
+                            raise
+                        if self._switch_compare_hook is not None:
+                            for index in range(start, end):
+                                self._switch_compare_hook(switch_id, index)
+            finally:
+                new_fd.close()
+
+            # Atomic cut-over under the store lock: block operations pause
+            # only for this short metadata commit.
+            with self._lock:
+                if os.path.getsize(managed) != self.template_size:
+                    raise DiskError(
+                        "staged template changed size before switch commit"
+                    )
+                new_template_fd = open(managed, "rb")
+                old_managed = self.active_template_path
+                self._db.execute("BEGIN IMMEDIATE")
+                try:
+                    self._meta_set("template_path", managed)
+                    self._meta_set("template_source_path", source_path)
+                    self._meta_set("template_seq", seq)
+                    self._db.execute(
+                        "UPDATE template_switches SET state=?, error=NULL, "
+                        "blocks_total=?, blocks_equal=?, blocks_copied=?, "
+                        "updated_at=? WHERE switch_id=?",
+                        (
+                            SWITCH_DONE,
+                            total,
+                            equal,
+                            copied,
+                            time.time(),
+                            switch_id,
+                        ),
+                    )
+                    self._db.execute("COMMIT")
+                except Exception:
+                    self._db.execute("ROLLBACK")
+                    new_template_fd.close()
+                    raise
+                old_fd = self._template_fd
+                self._template_fd = new_template_fd
+                if old_fd is not None:
+                    old_fd.close()
+                self._fsync_dir(self.templates_dir)
+                # The committed active image is the new one; the previous
+                # managed image is now unreferenced and can be reclaimed.
+                if os.path.abspath(old_managed) != os.path.abspath(managed):
+                    self._safe_remove(old_managed)
+        except Exception as exc:  # worker must never die silently
+            with self._lock:
+                try:
+                    self._db.execute(
+                        "UPDATE template_switches SET state=?, error=?, "
+                        "updated_at=? WHERE switch_id=?",
+                        (SWITCH_FAILED, str(exc), time.time(), switch_id),
+                    )
+                except sqlite3.Error:
+                    pass
+                self._safe_remove(managed)
+        finally:
+            with self._lock:
+                self._switch_op_active = False
                 self._gc_generation += 1
 
     # ------------------------------------------------------------- lifecycle
     def close(self) -> None:
-        # Do not close SQLite out from under a still-running worker of this
-        # instance; wait briefly for it to reach a terminal state.
+        # Do not close SQLite out from under still-running workers of this
+        # instance; wait briefly for them to reach a terminal state.
         thread = self._gc_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=30)
+        thread = self._switch_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=30)
         with self._lock:

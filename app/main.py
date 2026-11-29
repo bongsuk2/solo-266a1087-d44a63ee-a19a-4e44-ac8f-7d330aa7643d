@@ -24,15 +24,20 @@ from .schemas import (
     ReadResponse,
     StatsResponse,
     StatusResponse,
+    TemplateInfoResponse,
+    TemplateSwitchRequest,
+    TemplateSwitchResponse,
 )
 from .storage import (
     BadBlockSize,
+    BadTemplateImage,
     BLOCK_SIZE,
     DiskError,
     DiskStore,
     GCConflict,
     BlockOutOfRange,
     NotFound,
+    TemplateSwitchConflict,
 )
 
 @contextlib.asynccontextmanager
@@ -68,11 +73,11 @@ store: DiskStore | None = None
 # ---------------------------------------------------------------- error map
 @app.exception_handler(DiskError)
 async def _disk_error_handler(_request: Request, exc: DiskError) -> JSONResponse:
-    if isinstance(exc, GCConflict):
+    if isinstance(exc, (GCConflict, TemplateSwitchConflict)):
         status = 409
     elif isinstance(exc, (BlockOutOfRange, NotFound)):
         status = 404
-    elif isinstance(exc, BadBlockSize):
+    elif isinstance(exc, (BadBlockSize, BadTemplateImage)):
         status = 400
     else:
         status = 500
@@ -99,6 +104,7 @@ def health() -> HealthResponse:
         block_count=store.block_count,
         block_size=BLOCK_SIZE,
         gc_running=store.gc_running(),
+        switch_running=store.switch_running(),
     )
 
 
@@ -278,3 +284,60 @@ def gc_get(run_id: int) -> GCRunResponse:
 def gc_retry(run_id: int) -> GCRunResponse:
     """Retry a failed run. Already-confirmed writes and discards stay intact."""
     return GCRunResponse(**store.retry_gc(run_id))
+
+
+# ---------------------------------------------------------- template switch
+@app.get("/v1/template", response_model=TemplateInfoResponse, tags=["template"])
+def template_info() -> TemplateInfoResponse:
+    """Information about the currently active read-only template image."""
+    return TemplateInfoResponse(**store.template_info())
+
+
+@app.post(
+    "/v1/template/switch",
+    response_model=TemplateSwitchResponse,
+    tags=["template"],
+)
+def template_switch(payload: TemplateSwitchRequest) -> TemplateSwitchResponse:
+    """Start replacing the active template with a same-size new read-only image.
+
+    The new image is compared block by block with the active template.
+    Blocks still inherited from the old template keep their old value in the
+    differential disk when the contents differ; identical blocks start
+    reading from the new image. The run executes in the background and is
+    mutually exclusive with garbage collection.
+    """
+    return TemplateSwitchResponse(**store.start_template_switch(payload.path))
+
+
+@app.get(
+    "/v1/template/switches",
+    response_model=list[TemplateSwitchResponse],
+    tags=["template"],
+)
+def template_switch_list(limit: int = 20) -> list[TemplateSwitchResponse]:
+    return [
+        TemplateSwitchResponse(**r) for r in store.list_template_switches(limit)
+    ]
+
+
+@app.get(
+    "/v1/template/switches/{switch_id}",
+    response_model=TemplateSwitchResponse,
+    tags=["template"],
+)
+def template_switch_get(switch_id: int) -> TemplateSwitchResponse:
+    run = store.get_template_switch(switch_id)
+    if run is None:
+        raise NotFound(f"template switch {switch_id} not found")
+    return TemplateSwitchResponse(**run)
+
+
+@app.post(
+    "/v1/template/switches/{switch_id}/retry",
+    response_model=TemplateSwitchResponse,
+    tags=["template"],
+)
+def template_switch_retry(switch_id: int) -> TemplateSwitchResponse:
+    """Retry a failed/interrupted switch. The old template stays in use."""
+    return TemplateSwitchResponse(**store.retry_template_switch(switch_id))
